@@ -2686,16 +2686,21 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
     if (b0 >= nb) return;
     const uint32_t thr = (uint32_t) g_sp_state[4][q][0];
     const int eq_budget = (int) (width - g_sp_state[4][q][1]);
-    if (t == 0) {                                      // the cells the chunks before this one select / hold at thr
-        int sel = 0, eqb = 0;
-        for (int c = 0; c < (int) blockIdx.x; ++c) {
-            const int g2 = g_sp_cnt[q][c][0], e2 = g_sp_cnt[q][c][1];
-            const int take = eq_budget - eqb < 0 ? 0 : (eq_budget - eqb > e2 ? e2 : eq_budget - eqb);
-            sel += g2 + take;
-            eqb += e2;
+    if (warp == 0) {
+        int sum_gt = 0, sum_eq = 0;
+        for (int c = lane; c < (int) blockIdx.x; c += 32) {
+            sum_gt += g_sp_cnt[q][c][0];
+            sum_eq += g_sp_cnt[q][c][1];
         }
-        s_sel0 = sel;
-        s_eqb0 = eqb;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_gt += __shfl_down_sync(0xffffffffu, sum_gt, off);
+            sum_eq += __shfl_down_sync(0xffffffffu, sum_eq, off);
+        }
+        if (lane == 0) {
+            s_sel0 = sum_gt + min(max(eq_budget, 0), sum_eq);
+            s_eqb0 = sum_eq;
+        }
     }
     const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
     const int64_t per = (SP_CH / 32) / SP_W;           // rows of 32 blocks per warp
