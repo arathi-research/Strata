@@ -1152,6 +1152,22 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(con
     block_scores_rows_body<NQ>(pooled, dead, q_idx, steps, nq, max_blocks, out);
 }
 
+#if !defined(__HIPCC__)
+template <int NQ>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) wave164_block_scores_rows_kernel(
+    const float* __restrict__ pooled, const float* __restrict__ dead, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int nq, int64_t max_blocks, float* __restrict__ out,
+    int32_t* __restrict__ scratch) {
+    // One CTA per active histogram, even on rows where the scorer exits early.
+    // The first reader is the next kernel on this stream, not another scoring CTA.
+    constexpr int threads = SCORE_WARPS * 32;
+    static_assert(wave164_reset_ints(NQ) % threads == 0);
+    if (blockIdx.x < wave164_reset_ints(NQ) / threads)
+        scratch[blockIdx.x * threads + threadIdx.x] = 0;
+    block_scores_rows_body<NQ>(pooled, dead, q_idx, steps, nq, max_blocks, out);
+}
+#endif
+
 // Slot-grouped block scores: blockIdx.y selects one slot group g, reading that slot's pooled/dead
 // keys once across all ntok[g] contiguous draft rows with the exact QSAROWS reduce-scatter arithmetic (bitwise).
 template <int MAX_NQ>
@@ -2853,9 +2869,18 @@ bool qsa_select_wave164(const float* pooled, const float* dead, const float* q_i
         qsa_selection_width(kTopkMaxCells, s) != cap || !scratch) return false;
     const int n = (int) nq;
     const cudaStream_t ns = (cudaStream_t) stream;
-    if (launch_scores_rows(pooled, dead, q_idx, steps, n, max_blocks, scores, wave164_grid(n), ns) != cudaSuccess)
-        return false;
-    if (cudaMemsetAsync(scratch, 0, wave164_reset_ints(n) * sizeof(int32_t), ns) != cudaSuccess) return false;
+    constexpr int threads = SCORE_WARPS * 32;
+    static_assert([] {
+        for (int t = 1; t <= kWave164Rows; ++t)
+            if (wave164_grid(t) * threads < wave164_reset_ints(t)) return false;
+        return true;
+    }());
+    const int gx = wave164_grid(n);
+    if (n == 1) wave164_block_scores_rows_kernel<1><<<gx, threads, 0, ns>>>(pooled, dead, q_idx, steps, n, max_blocks, scores, scratch);
+    else if (n == 2) wave164_block_scores_rows_kernel<2><<<gx, threads, 0, ns>>>(pooled, dead, q_idx, steps, n, max_blocks, scores, scratch);
+    else if (n == 3) wave164_block_scores_rows_kernel<3><<<gx, threads, 0, ns>>>(pooled, dead, q_idx, steps, n, max_blocks, scores, scratch);
+    else wave164_block_scores_rows_kernel<4><<<gx, threads, 0, ns>>>(pooled, dead, q_idx, steps, n, max_blocks, scores, scratch);
+    if (cudaGetLastError() != cudaSuccess) return false;
     const dim3 grid(kWave164Chunks, n);
     return launch_topk_split<true>(scores, steps, max_blocks, cap, ids, grid, Wave164SplitStorage{scratch}, ns);
 }
