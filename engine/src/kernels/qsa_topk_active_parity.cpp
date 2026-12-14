@@ -2,6 +2,7 @@
 // Compare selected IDs only: unused output padding is not part of the API contract.
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "deep256_graph.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdio>
@@ -54,6 +55,14 @@ bool check(Case c) {
     k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, da, nullptr);
     k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, db, nullptr, active);
     ck(cudaDeviceSynchronize());
+    if (c.ctx == 131072 && c.queries == 256 && c.mode == 0) {
+        const auto exec = deep256::capture([&](cudaStream_t stream) {
+            k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, db, stream, active);
+        }, c.queries, stride, false, deep256::enabled("STRATA_TOPK_SAMPLE"));
+        ck(cudaGraphLaunch(exec, nullptr));
+        ck(cudaDeviceSynchronize());
+        ck(cudaGraphExecDestroy(exec));
+    }
     std::vector<int32_t> a((size_t)(c.queries * cap)), b(a.size());
     ck(cudaMemcpy(a.data(), da, a.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     ck(cudaMemcpy(b.data(), db, b.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));

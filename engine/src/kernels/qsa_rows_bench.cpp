@@ -24,6 +24,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/rope_scaling.hpp"
+#include "deep256_graph.hpp"
 
 #include <cuda_runtime.h>
 
@@ -89,7 +90,7 @@ struct Timer {
     }
 };
 
-constexpr int NH = 24, HD = 256, NKV = 2, IQ = 4, ID = 128;
+constexpr int NH = strata::core::kCompiledGeometry.n_head, HD = 256, NKV = 2, IQ = 4, ID = 128;
 constexpr int MAXT = 4;
 
 struct Table {   // us[T] for T = 1..MAXT
@@ -238,6 +239,12 @@ int main(int argc, char** argv) {
     Timer tm;
     Table t_scores, t_topk, t_attn, t_append, t_layer, t_dense;
     for (int T = 1; T <= MAXT; ++T) {
+        const auto exec = deep256::capture([&](cudaStream_t stream) {
+            k::qsa_block_topk(scores, steps, T, max_blocks, cap, s, ids, stream);
+        }, T, max_blocks, deep256::enabled("STRATA_TOPK_SPLIT"), false);
+        ck(cudaGraphLaunch(exec, st), "dispatch");
+        ck(cudaStreamSynchronize(st), "dispatch sync");
+        ck(cudaGraphExecDestroy(exec), "destroy");
         t_scores.us[T] = tm.us([&] { k::qsa_block_scores(pooled, dead, q_idx, steps, T, max_blocks, s, scores, st); }, iters);
         t_topk.us[T] = tm.us([&] { k::qsa_block_topk(scores, steps, T, max_blocks, cap, s, ids, st); }, iters);
         t_attn.us[T] = tm.us([&] { k::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, T, st); }, iters);
