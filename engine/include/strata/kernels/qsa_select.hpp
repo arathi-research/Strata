@@ -68,6 +68,14 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
 bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+/// Wave164 decode only: row scores and split top-k on one stream. `scratch` holds kWave164ScratchInts
+/// device ints (qsa_wave164.hpp), private to the verifier. False can follow a launch: do not fall back.
+bool qsa_select_wave164(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                        int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
+                        int32_t* ids, int32_t* scratch, void* stream);
+#endif
+
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 /// On AMD it is the gfx12 (RDNA4) WMMA kernel (a three-way bf16 split, six products); false on any other AMD target.

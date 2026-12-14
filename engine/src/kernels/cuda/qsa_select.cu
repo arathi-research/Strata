@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
+#if !defined(__HIPCC__)
+#include "strata/kernels/qsa_wave164.hpp"
+#endif
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -2277,17 +2280,25 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
+static bool scores_rows_supported(int64_t nq, const QsaShapes& s) {
+    return nq >= 1 && nq <= 4 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R;
+}
+
+static cudaError_t launch_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                                      int n, int64_t max_blocks, float* scores, int grid, cudaStream_t st) {
+    if (n == 1) block_scores_rows_kernel<1><<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    else if (n == 2) block_scores_rows_kernel<2><<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    else if (n == 3) block_scores_rows_kernel<3><<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    else block_scores_rows_kernel<4><<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
+    return cudaGetLastError();
+}
+
 bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return true;
-    if (nq > 4 || s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
-    cudaStream_t st = (cudaStream_t) stream;
-    const int n = (int) nq;
-    if (n == 1) block_scores_rows_kernel<1><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else if (n == 2) block_scores_rows_kernel<2><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else if (n == 3) block_scores_rows_kernel<3><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    else block_scores_rows_kernel<4><<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, n, max_blocks, scores);
-    const cudaError_t e = cudaGetLastError();
+    if (!scores_rows_supported(nq, s)) return false;
+    const cudaError_t e = launch_scores_rows(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, 256,
+                                             (cudaStream_t) stream);
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
@@ -2555,6 +2566,20 @@ __device__ int g_sp_hist[SP_MAXQ][4][256];
 __device__ int g_sp_state[5][SP_MAXQ][2];          // after p digits: prefix, above
 __device__ int g_sp_cnt[SP_MAXQ][SP_MAXCH][2];     // per chunk: cells above the threshold, cells at it
 
+struct LegacySplitStorage {
+    __device__ __forceinline__ int* hist(int q, int pass) const { return g_sp_hist[q][pass]; }
+    __device__ __forceinline__ int* state(int pass, int q) const { return g_sp_state[pass][q]; }
+    __device__ __forceinline__ int* cnt(int q, int chunk) const { return g_sp_cnt[q][chunk]; }
+};
+
+static_assert(kWave164Chunks == (kWave164MaxBlocks + SP_CH - 1) / SP_CH);
+struct Wave164SplitStorage {
+    int32_t* scratch;
+    __device__ __forceinline__ int* hist(int q, int pass) const { return scratch + wave164_hist(q, pass); }
+    __device__ __forceinline__ int* state(int pass, int q) const { return scratch + wave164_state(pass, q); }
+    __device__ __forceinline__ int* cnt(int q, int chunk) const { return scratch + wave164_cnt(q, chunk); }
+};
+
 // the digit of pass `p` from its complete histogram: block_topk_kernel's scan as a parallel suffix sum
 __device__ void sp_digit(const int* __restrict__ h, int width, int above, int& digit, int& above_out, int* s_buf) {
     const int t = threadIdx.x;
@@ -2587,9 +2612,10 @@ __device__ void sp_digit(const int* __restrict__ h, int width, int above, int& d
     __syncthreads();
 }
 
-template <int P>
+template <int P, class Storage>
 __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __restrict__ scores,
-                                                               const int32_t* __restrict__ steps, int64_t max_blocks) {
+                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                               Storage sp) {
     __shared__ int hist[SP_W][256];
     __shared__ int s_buf[256];
     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -2600,14 +2626,16 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
     uint32_t prefix = 0;
     int above = 0;
     if (P > 0) {
-        const int pa = g_sp_state[P - 1][q][0], ab = g_sp_state[P - 1][q][1];
+        const int* prev = sp.state(P - 1, q);
         int d, ab2;
-        sp_digit(g_sp_hist[q][P - 1], (int) width, ab, d, ab2, s_buf);
-        prefix = (uint32_t) pa | ((uint32_t) d << (24 - 8 * (P - 1)));
+        sp_digit(sp.hist(q, P - 1), (int) width, prev[1], d, ab2, s_buf);
+        prefix = (uint32_t) prev[0] | ((uint32_t) d << (24 - 8 * (P - 1)));
         above = ab2;
-        if (blockIdx.x == 0 && t == 0) { g_sp_state[P][q][0] = (int) prefix; g_sp_state[P][q][1] = above; }
-    } else if (blockIdx.x == 0 && t == 0) {
-        g_sp_state[0][q][0] = 0; g_sp_state[0][q][1] = 0;
+    }
+    if (blockIdx.x == 0 && t == 0) {
+        int* state = sp.state(P, q);
+        state[0] = (int) prefix;
+        state[1] = above;
     }
     if (P == 4 || b0 >= nb) return;
     constexpr int shift = 24 - 8 * (P < 4 ? P : 0);
@@ -2625,23 +2653,29 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
     __syncthreads();
     int s = 0;
     for (int w2 = 0; w2 < SP_W; ++w2) s += hist[w2][t];
-    if (s) atomicAdd(&g_sp_hist[q][P][t], s);
+    if (s) atomicAdd(sp.hist(q, P) + t, s);
 }
 
 // the threshold from pass 3's histogram, then each chunk's cells above / at it
+template <class Storage>
 __global__ void __launch_bounds__(SP_T) topk_split_count_kernel(const float* __restrict__ scores,
-                                                                const int32_t* __restrict__ steps, int64_t max_blocks) {
+                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                                Storage sp) {
     __shared__ int s_buf[256];
     __shared__ int s_r[2][SP_W];
     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int32_t* st = steps + (int64_t) q * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     if (n_kv <= width) return;
-    const int pa = g_sp_state[3][q][0], ab = g_sp_state[3][q][1];
+    const int* prev = sp.state(3, q);
     int d, ab2;
-    sp_digit(g_sp_hist[q][3], (int) width, ab, d, ab2, s_buf);
-    const uint32_t thr = (uint32_t) pa | (uint32_t) d;
-    if (blockIdx.x == 0 && t == 0) { g_sp_state[4][q][0] = (int) thr; g_sp_state[4][q][1] = ab2; }
+    sp_digit(sp.hist(q, 3), (int) width, prev[1], d, ab2, s_buf);
+    const uint32_t thr = (uint32_t) prev[0] | (uint32_t) d;
+    if (blockIdx.x == 0 && t == 0) {
+        int* state = sp.state(4, q);
+        state[0] = (int) thr;
+        state[1] = ab2;
+    }
     const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
     const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
     const float* sc = scores + (int64_t) q * max_blocks;
@@ -2662,15 +2696,17 @@ __global__ void __launch_bounds__(SP_T) topk_split_count_kernel(const float* __r
     if (t == 0) {
         int g2 = 0, e2 = 0;
         for (int w2 = 0; w2 < SP_W; ++w2) { g2 += s_r[0][w2]; e2 += s_r[1][w2]; }
-        g_sp_cnt[q][blockIdx.x][0] = g2;
-        g_sp_cnt[q][blockIdx.x][1] = e2;
+        int* cnt = sp.cnt(q, blockIdx.x);
+        cnt[0] = g2;
+        cnt[1] = e2;
     }
 }
 
 // the emit: block_topk_wide_kernel's within a chunk, offset by the chunks before it
+template <class Storage>
 __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __restrict__ scores,
                                                                const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                               int64_t cap, int32_t* __restrict__ ids) {
+                                                               int64_t cap, int32_t* __restrict__ ids, Storage sp) {
     __shared__ int s_gt[SP_W], s_eq[SP_W];
     __shared__ int s_sel0, s_eqb0;
     const int q = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -2684,12 +2720,14 @@ __global__ void __launch_bounds__(SP_T) topk_split_emit_kernel(const float* __re
         return;
     }
     if (b0 >= nb) return;
-    const uint32_t thr = (uint32_t) g_sp_state[4][q][0];
-    const int eq_budget = (int) (width - g_sp_state[4][q][1]);
+    const int* state = sp.state(4, q);
+    const uint32_t thr = (uint32_t) state[0];
+    const int eq_budget = (int) (width - state[1]);
     if (t == 0) {                                      // the cells the chunks before this one select / hold at thr
         int sel = 0, eqb = 0;
         for (int c = 0; c < (int) blockIdx.x; ++c) {
-            const int g2 = g_sp_cnt[q][c][0], e2 = g_sp_cnt[q][c][1];
+            const int* cnt = sp.cnt(q, c);
+            const int g2 = cnt[0], e2 = cnt[1];
             const int take = eq_budget - eqb < 0 ? 0 : (eq_budget - eqb > e2 ? e2 : eq_budget - eqb);
             sel += g2 + take;
             eqb += e2;
@@ -2773,6 +2811,24 @@ bool topk_split_device() {
     return ok[dev] == 1;
 }
 
+// The legacy caller checks cudaGetLastError after the sequence. Wave164 must stop on the first failed launch.
+template <bool CheckLaunches, class Storage>
+static bool launch_topk_split(const float* scores, const int32_t* steps, int64_t max_blocks, int64_t cap,
+                              int32_t* ids, dim3 grid, Storage sp, cudaStream_t s) {
+    topk_split_hist_kernel<0><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, sp);
+    if (CheckLaunches && cudaGetLastError() != cudaSuccess) return false;
+    topk_split_hist_kernel<1><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, sp);
+    if (CheckLaunches && cudaGetLastError() != cudaSuccess) return false;
+    topk_split_hist_kernel<2><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, sp);
+    if (CheckLaunches && cudaGetLastError() != cudaSuccess) return false;
+    topk_split_hist_kernel<3><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, sp);
+    if (CheckLaunches && cudaGetLastError() != cudaSuccess) return false;
+    topk_split_count_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, sp);
+    if (CheckLaunches && cudaGetLastError() != cudaSuccess) return false;
+    topk_split_emit_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, cap, ids, sp);
+    return !CheckLaunches || cudaGetLastError() == cudaSuccess;
+}
+
 bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                           int32_t* ids, cudaStream_t s) {
     const int64_t nch = (max_blocks + SP_CH - 1) / SP_CH;
@@ -2787,13 +2843,21 @@ bool qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq,
     }
     if (cudaMemsetAsync(hist_ptr[dev], 0, (size_t) nq * 4 * 256 * sizeof(int), s) != cudaSuccess) return false;
     const dim3 grid((unsigned) nch, (unsigned) nq);
-    topk_split_hist_kernel<0><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
-    topk_split_hist_kernel<1><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
-    topk_split_hist_kernel<2><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
-    topk_split_hist_kernel<3><<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
-    topk_split_count_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks);
-    topk_split_emit_kernel<<<grid, SP_T, 0, s>>>(scores, steps, max_blocks, cap, ids);
-    return true;
+    return launch_topk_split<false>(scores, steps, max_blocks, cap, ids, grid, LegacySplitStorage{}, s);
+}
+
+bool qsa_select_wave164(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
+                        int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, float* scores,
+                        int32_t* ids, int32_t* scratch, void* stream) {
+    if (!scores_rows_supported(nq, s) || max_blocks != kWave164MaxBlocks || cap != 2051 ||
+        qsa_selection_width(kTopkMaxCells, s) != cap || !scratch) return false;
+    const int n = (int) nq;
+    const cudaStream_t ns = (cudaStream_t) stream;
+    if (launch_scores_rows(pooled, dead, q_idx, steps, n, max_blocks, scores, wave164_grid(n), ns) != cudaSuccess)
+        return false;
+    if (cudaMemsetAsync(scratch, 0, wave164_reset_ints(n) * sizeof(int32_t), ns) != cudaSuccess) return false;
+    const dim3 grid(kWave164Chunks, n);
+    return launch_topk_split<true>(scores, steps, max_blocks, cap, ids, grid, Wave164SplitStorage{scratch}, ns);
 }
 #endif
 

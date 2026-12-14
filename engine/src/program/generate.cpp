@@ -4880,6 +4880,14 @@ int main(int argc, char** argv) {
             }
         }
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const auto wave_flag = strata::core::wave164_flag(std::getenv("STRATA_VERIFY_WAVE164"));
+    if (wave_flag == strata::core::Wave164Flag::Invalid ||
+        (wave_flag == strata::core::Wave164Flag::Enabled && !o.serve)) {
+        std::fprintf(stderr, "strata serve: STRATA_VERIFY_WAVE164 requires 0 or 1 and --serve when enabled\n");
+        return 2;
+    }
+#endif
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
@@ -12437,6 +12445,7 @@ int main(int argc, char** argv) {
         // to the suffix/prompt-lookup drafter (DraftPolicy still picks Lookup vs plain per round) or, when
         // neither fires, plain one-token-per-round decoding - slower, never wrong: the verify window still
         // confirms every emitted token against the real model regardless of where the draft came from.
+        using strata::core::VerifyPurpose;
         const bool use_mtp = !o.mtp.empty();
         // STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path may take a blob a helper's VRAM cache already
         // holds from that cache instead of reading the files again.  The helpers are idle while a prompt is read
@@ -13615,6 +13624,24 @@ int main(int argc, char** argv) {
             for (int st = 0; st + 1 < n_stages; ++st) stage_ver_p(st, 1).set_next(&stage_ver_p(st + 1, 1), &split_drive_b);
         }
         ver.set_remote_expert_opt(remote_opt.get());
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        if (wave_flag == strata::core::Wave164Flag::Enabled) {
+            if (!strata::core::wave164_serve(o.serve, use_mtp, use_df2, o.batch, n_stages, multi_gpu, split_same,
+                                             peer.valid(), remote_caches, bool(remote_opt), pipe, batch_mtp)) {
+                std::fprintf(stderr, "strata serve: STRATA_VERIFY_WAVE164 requires single-GPU MTP without "
+                                     "batching, DFlash2, split, pipeline, peer or remote experts\n");
+                return 2;
+            }
+            if (!strata::core::wave164_selectors(std::getenv("STRATA_QSA_ROWS"), std::getenv("STRATA_TOPK_OLD"),
+                    std::getenv("STRATA_TOPK_SPLIT"), std::getenv("STRATA_SELECT_LONG"), std::getenv("STRATA_TOPK_SAMPLE"),
+                    std::getenv("STRATA_SCORES_THREAD"), std::getenv("STRATA_SELECT_TWO_PASS"), std::getenv("STRATA_SCORES_MULTI"))) {
+                std::fprintf(stderr, "strata serve: STRATA_VERIFY_WAVE164 requires STRATA_QSA_ROWS=1 "
+                                     "and stock SM86 score and top-k settings (unset STRATA_TOPK_OLD)\n");
+                return 2;
+            }
+            ver.set_wave164(true);
+        }
+#endif
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
@@ -16502,12 +16529,12 @@ int main(int argc, char** argv) {
                 for (int t = 1; t <= o.spec && wok; ++t) {
                     if (!((lookup_size_mask(o) >> t) & 1u)) continue;
                     bool no_vram = false;
-                    if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
+                    if (!ver.prepare(t, no_vram, werr, 0, VerifyPurpose::Stock)) { if (no_vram) continue; wok = false; break; }
                     const Clock::time_point t0 = Clock::now();
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                    wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr, VerifyPurpose::Stock) && !drive.d.failed;
                     char wb[48];
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -16652,10 +16679,10 @@ int main(int argc, char** argv) {
         // --lookup-max-t: a lookup window's graph is captured before its round; a size whose graph finds no VRAM is
         // dropped for good (the policy never picks it again) and the round takes the next smaller allowed size.
         // -1: a capture failed for another reason (err says why).
-        auto graph_fits = [&](int t) -> int {
+        auto graph_fits = [&](int t, int64_t pos0, VerifyPurpose purpose) -> int {
             while (t > 1) {
                 bool no_vram = false;
-                if (ver.prepare(t, no_vram, err)) return t;
+                if (ver.prepare(t, no_vram, err, pos0, purpose)) return t;
                 if (!no_vram) return -1;
                 policy.disable(t);
                 std::fprintf(stderr, "strata serve: no VRAM for the %d-token window graph: that size is dropped, "
@@ -20569,7 +20596,7 @@ int main(int argc, char** argv) {
                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
                     // one whose graph finds no VRAM is dropped as in decode
                     if (o.lookup_max_t > 0) {
-                        T = graph_fits(policy.fit(T));
+                        T = graph_fits(policy.fit(T), q, VerifyPurpose::Stock);
                         if (T < 0) { e = err; return false; }
                     }
                     for (int t = 0; t < T; ++t) {
@@ -20579,7 +20606,7 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
+                    if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e, VerifyPurpose::Stock) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
@@ -22803,6 +22830,7 @@ int main(int argc, char** argv) {
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
+                const auto purpose = merged ? VerifyPurpose::Stock : VerifyPurpose::Decode;
                 bool from_sfx = false;
                 int sfx_pad = 0;      // a learning stretch's lookup window longer than the proposal: the filler rows (DraftPolicy::Pick::pad)
                 int sfx_match = 0;
@@ -22872,7 +22900,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                             if (pk.lookup && !trace_nopick && o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
-                                const int t = graph_fits(T);
+                                const int t = graph_fits(T, p, purpose);
                                 if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 T = t;
                             }
@@ -22884,7 +22912,7 @@ int main(int argc, char** argv) {
                                 T = s; from_sfx = true; sfx_pad = s - 1; sfx_match = 0;
                                 for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
                                 if (o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
-                                    const int t = graph_fits(T);
+                                    const int t = graph_fits(T, p, purpose);
                                     if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                     T = t;
                                 }
@@ -22896,7 +22924,7 @@ int main(int argc, char** argv) {
                     sfx.propose(S_look - 1, sbuf.data());
                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
-                        const int t = graph_fits(T);
+                        const int t = graph_fits(T, p, purpose);
                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         T = t;
                     }
@@ -22918,7 +22946,7 @@ int main(int argc, char** argv) {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                     if (chain_n > 0 && o.lookup_max_t > 0) {
-                        const int t = graph_fits(T + chain_n);
+                        const int t = graph_fits(T + chain_n, p, purpose);
                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         chain_n = std::max(0, t - T);
                     }
@@ -23124,7 +23152,7 @@ int main(int argc, char** argv) {
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err, purpose) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
@@ -25270,7 +25298,7 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err, strata::core::VerifyPurpose::Stock)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
