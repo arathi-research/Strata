@@ -1146,7 +1146,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rows_kernel(con
                                                                              const float* __restrict__ q_idx,
                                                                              const int32_t* __restrict__ steps, int nq,
                                                                              int64_t max_blocks, float* __restrict__ out) {
-    block_scores_rows_body<NQ>(pooled, dead, q_idx, steps, nq, max_blocks, out);
+    block_scores_rows_body<NQ>(pooled, dead, q_idx, steps, NQ >= 3 ? NQ : nq, max_blocks, out);
 }
 
 // Slot-grouped block scores: blockIdx.y selects one slot group g, reading that slot's pooled/dead
