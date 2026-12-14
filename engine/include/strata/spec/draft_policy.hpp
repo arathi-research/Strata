@@ -155,6 +155,15 @@ public:
 
     explicit DraftPolicy(int max_t, double margin = 0.03);
 
+    // Prompt-specific outcomes start from their priors. Keep measured window
+    // costs, timing probe history, calibration and disabled graph sizes.
+    void reset_acceptance() {
+        mtp_tok_ = {}; mtp_n_ = {};
+        ok_ = {}; bad_ = {};
+        cok_ = {}; cbad_ = {};
+        pa_ok_ = {}; pa_n_ = {};
+    }
+
     struct Pick {
         bool lookup = false;
         int t = 1;                      // window size (1 + drafts)

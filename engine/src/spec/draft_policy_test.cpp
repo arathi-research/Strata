@@ -30,6 +30,31 @@ double cost(int t) { return 19.0 + 10.5 * (t - 1); }   // ms per round, measured
 int main() {
     std::printf("draft_policy_test\n");
     {
+        DraftPolicy p(6), fresh(6);
+        p.disable(6);
+        for (int t = 1; t <= 5; ++t) p.observe_forced(t, 12.0);
+        const float prob = 0.8f;
+        for (int i = 0; i < 50; ++i) {
+            p.observe(false, 4, 0, 0, 12.0);
+            p.observe(true, 3, 0, 30, 12.0);
+            p.observe_chain(2, 1, 2, 12, 12.0);
+            p.observe_probs(&prob, 1, 0);
+        }
+        check(p.choose(4, 1, 4).lookup && p.lookup_rate(30) < fresh.lookup_rate(30) &&
+              p.chain_rate(12) > fresh.chain_rate(12) && p.draft_rate(prob) < fresh.draft_rate(prob),
+              "first request learns MTP, suffix, chain and confidence outcomes");
+        const double learned = p.cost_ms(4);
+        p.reset_acceptance();
+        check(!p.choose(4, 1, 4).lookup && p.lookup_rate(30) == fresh.lookup_rate(30) &&
+              p.chain_rate(12) == fresh.chain_rate(12) && p.draft_rate(prob) == fresh.draft_rate(prob),
+              "second request uses fresh acceptance priors");
+        check(p.top_size() == 5 && p.cost_ms(4) == learned && learned != fresh.cost_ms(4),
+              "request boundary retains measured costs and disabled graph sizes");
+        p.observe(true, 4, 3, 30, 6.0);
+        check(p.cost_ms(4) < learned && p.lookup_rate(30) > fresh.lookup_rate(30),
+              "both timing and acceptance continue adapting within a request");
+    }
+    {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));   // MTP windows of 4: 3 tokens each
         const DraftPolicy::Pick k = p.choose(4, 0, 0);
