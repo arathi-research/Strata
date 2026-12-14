@@ -2597,6 +2597,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     if (n_kv <= width) return;
     const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
+    if (b0 >= nb) return;
     uint32_t prefix = 0;
     int above = 0;
     if (P > 0) {
@@ -2609,7 +2610,7 @@ __global__ void __launch_bounds__(SP_T) topk_split_hist_kernel(const float* __re
     } else if (blockIdx.x == 0 && t == 0) {
         g_sp_state[0][q][0] = 0; g_sp_state[0][q][1] = 0;
     }
-    if (P == 4 || b0 >= nb) return;
+    if (P == 4) return;
     constexpr int shift = 24 - 8 * (P < 4 ? P : 0);
     const uint32_t hi_mask = P == 0 ? 0u : (0xffffffffu << (shift + 8));
     for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
@@ -2637,12 +2638,13 @@ __global__ void __launch_bounds__(SP_T) topk_split_count_kernel(const float* __r
     const int32_t* st = steps + (int64_t) q * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     if (n_kv <= width) return;
+    const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
+    if (b0 >= nb) return;
     const int pa = g_sp_state[3][q][0], ab = g_sp_state[3][q][1];
     int d, ab2;
     sp_digit(g_sp_hist[q][3], (int) width, ab, d, ab2, s_buf);
     const uint32_t thr = (uint32_t) pa | (uint32_t) d;
     if (blockIdx.x == 0 && t == 0) { g_sp_state[4][q][0] = (int) thr; g_sp_state[4][q][1] = ab2; }
-    const int64_t nb = n_bid + 1, b0 = (int64_t) blockIdx.x * SP_CH;
     const int64_t b1 = b0 + SP_CH < nb ? b0 + SP_CH : nb;
     const float* sc = scores + (int64_t) q * max_blocks;
     int gt = 0, eq = 0;
