@@ -5,7 +5,7 @@ Optimized fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.2
 - **100% MoE experts resident in VRAM** (10,240 / 10,240 experts, zero RAM offload)
 - **262,144-token (256K) context** (`int8` KV cache) + **native Qwen4 MTP** + **CPU `strata-vision`** (`mmproj-F16.gguf`, 0 MiB VRAM) all loaded simultaneously inside **23,954 / 24,576 MiB** VRAM
 - **288.8 tok/s** decode on prose and **319.6 tok/s** decode on code (`UD-IQ4_XS`)
-- **2,496.9 tok/s** (`pp2048`) and **3,006.4 tok/s** (`pp8192`, **+52.4%** over `1,638.4 tok/s` baseline)
+- **2,496.9 tok/s** (`pp2048`) and **3,006.4 tok/s** (`pp8192`, **+83.5%** over `1,638.4 tok/s` baseline)
 
 ---
 
@@ -20,7 +20,7 @@ All runs below keep 100% of MoE experts in VRAM (0 RAM expert offload), the 20B 
 | `UD-Q4_K_M` | 16,384 (`int8`) | Yes | fits 24 GB | - | - | - |
 | `UD-Q4_K_XL` | 8,192 (`q4_0`) | No | fits 24 GB | - | - | - |
 
-Pure `T=1` decode (MTP off) on `UD-IQ4_XS` improved from **165.6 tok/s** (baseline `v0.2.25` + PR `#7774`) to **181.4 tok/s**, while `pp8192` prefill jumped from **1,638.4 tok/s** to **3,006.4 tok/s** (`+52.4%`).
+Pure `T=1` decode (MTP off) on `UD-IQ4_XS` improved from **165.6 tok/s** (baseline `v0.2.25` + PR `#7774`) to **181.4 tok/s**, while `pp8192` prefill jumped from **1,638.4 tok/s** to **3,006.4 tok/s** (`+83.5%`).
 
 ---
 
@@ -28,7 +28,7 @@ Pure `T=1` decode (MTP off) on `UD-IQ4_XS` improved from **165.6 tok/s** (baseli
 
 1. **Fused `256x8` router + resident expert planner (`route_and_plan_256x8`)**: Upstream `native_router` fast path only handled `512x10` (Qwen3.8-Flash-Next). `qwen4-opt` fuses Qwen4's `256x8` top-k routing and `resident_plan` into a single CUDA kernel launch (`verify_kernels.cu`, `verify.cpp`, `native_router.cu`).
 2. **Ampere (`sm_86`) default tuning & kernel fusion (`nv_defaults.cpp`, `native_bf16.cu`, `iq_kernels.cu`, `i8_expert.cuh`)**: Enabled `STRATA_QFUSE=1`, `STRATA_Q8_INPLACE=1`, `STRATA_SMALL_UNR=3`, `STRATA_Q8_SM60_BPS=6`, plus `lfuse_on(n >= 1)` and `self_commit` paths for single-token and speculative decode, Gated DeltaNet (`gdn_ab_body`), and `native_bf16` GEMV optimizations.
-3. **40-block trunk split & native Qwen4 MTP pack (`terminal/tools/qwen4_split_gguf.py`, `terminal/tools/qwen4_mtp_rt.py`)**: Cleanly splits the 40-layer trunk from the in-file `blk.40` MTP block and `per_layer_token_embd`, and packs `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` into a fast `Q4_0` + `40.5K` EN draft-vocab runtime pack.
+3. **40-block trunk split & native Qwen4 MTP pack (`terminal/tools/qwen4_split_gguf.py`, `terminal/tools/qwen4_mtp_rt.py`)**: Splits the 40-layer trunk from the in-file `blk.40` MTP block and `per_layer_token_embd`, and packs `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` into an MTP runtime with optional `Q4_0` experts. The benchmark's 40.5K EN draft vocabulary is a separate input.
 
 ---
 
@@ -37,7 +37,7 @@ Pure `T=1` decode (MTP off) on `UD-IQ4_XS` improved from **165.6 tok/s** (baseli
 ### 1. Build `strata` and CPU `strata-vision`
 
 ```bash
-git clone https://github.com/alesha-pro/Strata.git
+git clone https://github.com/arathi-research/Strata.git
 cd Strata
 
 # Main CUDA engine (sm_86 for RTX 3090; adjust CMAKE_CUDA_ARCHITECTURES for your GPU)
@@ -49,7 +49,7 @@ cmake -B build -S engine -G Ninja \
 cmake --build build -j
 
 # Optional CPU Vision encoder (0 MiB VRAM)
-cmake -B build-vision -S engine/vision -DCMAKE_BUILD_TYPE=Release
+cmake -B build-vision -S terminal/tools/vision -DCMAKE_BUILD_TYPE=Release
 cmake --build build-vision -j
 ```
 
@@ -60,19 +60,24 @@ Download `UD-IQ4_XS` (both shards), `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, and `mmpr
 ```bash
 # 1. Extract 40-layer trunk GGUF (leaves blk.40 MTP and per_layer_token_embd out)
 python3 terminal/tools/qwen4_split_gguf.py \
-  --in Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --out Qwen4-35B-A3B-UD-IQ4_XS-trunk40.gguf
 
-# 2. Pack runtime experts directory (pack-trunk40) and expert profile
-#    using Strata packer / terminal tools (see terminal/tools/qwen4_intake.py)
+# 2. Obtain a compatible runtime experts directory and expert profile.
+#    qwen4_intake.py inspects model files; it does not create these artifacts.
 
-# 3. Build native Qwen4 MTP runtime pack (Q4_0 experts + 40.5K EN draft vocab)
+# 3. Build the native Qwen4 MTP runtime pack with Q4_0 experts.
+#    The benchmark's draft vocabulary must be supplied separately.
 python3 terminal/tools/qwen4_mtp_rt.py \
-  --mtp-gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  --out MTP/rt-q4_0-dvocab
+  --gguf MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  --out MTP/rt-q4_0-dvocab --experts q4_0
 ```
 
-### 3. Launch (256K `int8` KV + Native MTP + CPU Vision, 1x RTX 3090)
+### 3. Engine invocation (256K `int8` KV + Native MTP, 1x RTX 3090)
+
+This example assumes the compatible expert pack, profile and draft vocabulary already exist.
+`--serve` exposes the engine's line protocol, not an HTTP API. The separate server and
+CPU vision reader are needed to handle image requests; this command alone does not start them.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./build/strata \
